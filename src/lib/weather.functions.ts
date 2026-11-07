@@ -3,7 +3,7 @@ import type { AreaNow, Briefing, DayOutlook, PeriodOutlook, Region, Station } fr
 
 const BASE = "https://api-open.data.gov.sg/v2/real-time/api";
 const UA = "WeatherOS/1.0 (+https://github.com/titanlyy/WeatherOS)";
-const TTL_MS = 75_000;
+const POLL_MS = 60_000;
 const WINDOW_MS = 10_200;
 
 const FAST = [
@@ -21,10 +21,7 @@ type Feed = Record<string, unknown> | null;
 type Feeds = Record<string, Feed>;
 
 let cache: { at: number; partial: boolean; data: Briefing; feeds: Feeds } | null = null;
-let fastFlight: Promise<Briefing> | null = null;
-let restFlight: Promise<void> | null = null;
-let waveAt = 0;
-let filledAt = 0;
+let refreshFlight: Promise<Briefing | null> | null = null;
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -61,7 +58,9 @@ async function fetchFeed(path: string, waitOnLimit: boolean): Promise<Feed> {
 
 async function wave(paths: readonly string[], feeds: Feeds, waitOnLimit: boolean) {
   const rows = await Promise.all(paths.map(async (path) => [path, await fetchFeed(path, waitOnLimit)] as const));
-  for (const [path, data] of rows) feeds[path] = data;
+  for (const [path, data] of rows) {
+    if (data) feeds[path] = data;
+  }
 }
 
 type StationRow = {
@@ -349,65 +348,46 @@ async function readRemembered(): Promise<{ at: number; data: Briefing } | null> 
   }
 }
 
-async function fillRest() {
-  if (restFlight) return restFlight;
-  if (cache && !cache.partial && Date.now() - cache.at < TTL_MS) return;
-  if (Date.now() - filledAt < WINDOW_MS) return;
-  restFlight = (async () => {
-    const wait = Math.max(0, WINDOW_MS - (Date.now() - waveAt));
-    if (wait) await sleep(wait);
+async function refreshAll(): Promise<Briefing | null> {
+  if (refreshFlight) return refreshFlight;
+  refreshFlight = (async () => {
     const feeds: Feeds = { ...(cache?.feeds ?? {}) };
-    const missing = [...FAST, ...REST].filter((path) => !feeds[path]);
-    if (missing.length) await wave(missing, feeds, true);
-    const data = assemble(feeds);
-    filledAt = Date.now();
-    waveAt = filledAt;
-    if (!data.failed) {
-      cache = { at: filledAt, partial: data.partial, data, feeds };
-      remember(filledAt, data);
-    }
-  })().finally(() => {
-    restFlight = null;
-  });
-  return restFlight;
-}
-
-async function loadFast(): Promise<Briefing> {
-  if (fastFlight) return fastFlight;
-  fastFlight = (async () => {
-    const feeds: Feeds = {};
     await wave(FAST, feeds, false);
-    waveAt = Date.now();
+    await sleep(WINDOW_MS);
+    await wave(REST, feeds, true);
+    const missing = [...FAST, ...REST].filter((path) => !feeds[path]);
+    if (missing.length > 0 && missing.length <= 6) await wave(missing, feeds, false);
     const data = assemble(feeds);
     if (!data.failed) {
-      cache = { at: Date.now(), partial: data.partial, data, feeds };
-      remember(Date.now(), data);
+      const at = Date.now();
+      cache = { at, partial: data.partial, data, feeds };
+      remember(at, data);
     }
-    void fillRest();
-    return data;
+    return data.failed ? (cache?.data ?? data) : data;
   })().finally(() => {
-    fastFlight = null;
+    refreshFlight = null;
   });
-  return fastFlight;
+  return refreshFlight;
 }
 
 export const getBriefing = createServerFn({ method: "GET" }).handler(async () => {
-  if (cache && !cache.partial && Date.now() - cache.at < TTL_MS) return cache.data;
   if (cache && (cache.data.stations.length > 0 || cache.data.regions.length > 0)) {
-    const stale = cache.partial || Date.now() - cache.at >= TTL_MS || Object.keys(cache.feeds).length === 0;
-    if (stale) void loadFast();
-    else void fillRest();
+    const stale = cache.partial || Date.now() - cache.at >= POLL_MS;
+    if (stale) void refreshAll();
     return cache.data;
   }
-  return loadFast();
+  return (await refreshAll()) ?? cache?.data ?? assemble({});
 });
 
 if (typeof window === "undefined") {
+  const slot = globalThis as typeof globalThis & { __weatherTimer?: ReturnType<typeof setInterval> };
+  if (slot.__weatherTimer) clearInterval(slot.__weatherTimer);
   void readRemembered()
     .then((saved) => {
       if (saved && !cache) cache = { at: saved.at, partial: saved.data.partial, data: saved.data, feeds: {} };
     })
     .finally(() => {
-      if (!cache || cache.partial || Date.now() - cache.at >= TTL_MS) void loadFast();
+      void refreshAll();
+      slot.__weatherTimer = setInterval(() => void refreshAll(), POLL_MS);
     });
 }

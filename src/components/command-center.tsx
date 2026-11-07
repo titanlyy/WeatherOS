@@ -20,7 +20,7 @@ import {
 } from "@/lib/weather-model";
 import { WireMap } from "@/components/wire-map";
 
-const REFRESH_MS = 90_000;
+const REFRESH_MS = 30_000;
 const LOCAL_KEY = "weatheros-briefing";
 const LOCAL_MAX_MS = 6 * 60 * 60 * 1000;
 
