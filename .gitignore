@@ -7,3 +7,4 @@ attachments/
 dist/
 *.log
 .project_id
+.output/

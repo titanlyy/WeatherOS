@@ -24,11 +24,11 @@ const REFRESH_MS = 30_000;
 const LOCAL_KEY = "weatheros-briefing";
 const LOCAL_MAX_MS = 6 * 60 * 60 * 1000;
 
-export function CommandCenter() {
+export function CommandCenter({ initialBriefing = null }: { initialBriefing?: Briefing | null }) {
   const [theme, setTheme] = useState<ThemeId>("cyber");
-  const [briefing, setBriefing] = useState<Briefing | null>(null);
+  const [briefing, setBriefing] = useState<Briefing | null>(initialBriefing);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialBriefing);
   const [now, setNow] = useState<Date | null>(null);
   const [selected, setSelected] = useState<Station | null>(null);
   const [focus, setFocus] = useState<{ lon: number; lat: number; nonce: number } | null>(null);
@@ -82,7 +82,11 @@ export function CommandCenter() {
             /* a full briefing is optional to keep */
           }
         }
-        timer = window.setTimeout(() => void load(), data.partial || data.failed ? 4_000 : REFRESH_MS);
+        // A snapshot from before a quiet night paints instantly but is old:
+        // come back quickly instead of waiting out the full refresh interval.
+        const age = Date.now() - Date.parse(data.fetchedAt);
+        const stale = !Number.isFinite(age) || age > 2 * 60_000;
+        timer = window.setTimeout(() => void load(), data.partial || data.failed || stale ? 4_000 : REFRESH_MS);
       } catch (err) {
         if (stop) return;
         setError(err instanceof Error ? err.message : "Could not reach the briefing service.");

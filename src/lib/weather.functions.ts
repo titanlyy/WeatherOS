@@ -20,8 +20,33 @@ const REST = ["rainfall", "pm25", "twenty-four-hr-forecast", "four-day-outlook",
 type Feed = Record<string, unknown> | null;
 type Feeds = Record<string, Feed>;
 
-let cache: { at: number; partial: boolean; data: Briefing; feeds: Feeds } | null = null;
-let refreshFlight: Promise<Briefing | null> | null = null;
+type CacheEntry = { at: number; partial: boolean; data: Briefing; feeds: Feeds };
+
+/**
+ * Shared across every copy of this module. TanStack Start bundles the server
+ * function once for the SSR graph and once for the server graph, so plain
+ * module state gives two caches and two refresh timers: doubled API load and
+ * answers that disagree with each other.
+ */
+type WeatherState = {
+  cache: CacheEntry | null;
+  refreshFlight: Promise<Briefing | null> | null;
+  restFlight: Promise<void> | null;
+  lastStart: number;
+  bootFlight: Promise<void> | null;
+  timer?: ReturnType<typeof setInterval>;
+};
+
+function state(): WeatherState {
+  const box = globalThis as typeof globalThis & { __weatheros?: WeatherState };
+  return (box.__weatheros ??= {
+    cache: null,
+    refreshFlight: null,
+    restFlight: null,
+    lastStart: 0,
+    bootFlight: null,
+  });
+}
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -321,14 +346,36 @@ function assemble(feeds: Feeds): Briefing {
   };
 }
 
-const CACHE_FILE = "/tmp/weatheros-briefing.json";
-const CACHE_MAX_MS = 6 * 60 * 60 * 1000;
+const CACHE_FILE = process.env.WEATHEROS_SNAPSHOT ?? "/tmp/weatheros-briefing.json";
+// A snapshot is a starting point, not a truth claim: a day-old briefing still
+// beats a blank page while the first pull runs.
+const CACHE_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+// Overlapping polls must not stack up ten-feed waves on a rate-limited API.
+const REFRESH_GAP_MS = 15_000;
+// Below this age, a thinner briefing never replaces a fuller one.
+const REGRESSION_MS = 15 * 60 * 1000;
+let writeSeq = 0;
 
 function remember(at: number, data: Briefing) {
   if (typeof window !== "undefined" || data.failed) return;
   if (!data.regions.length && !data.stations.length) return;
   void import("node:fs/promises")
-    .then(({ writeFile }) => writeFile(CACHE_FILE, JSON.stringify({ at, data })))
+    .then(async ({ writeFile, rename, stat }) => {
+      // A partial pull only seeds a missing snapshot; it never overwrites the
+      // last complete briefing, so a cold start always has the full picture.
+      if (data.partial) {
+        try {
+          await stat(CACHE_FILE);
+          return;
+        } catch {
+          /* nothing saved yet */
+        }
+      }
+      const body = JSON.stringify({ at, data });
+      const temp = `${CACHE_FILE}.${process.pid}.${++writeSeq}.tmp`;
+      await writeFile(temp, body, { mode: 0o600 });
+      await rename(temp, CACHE_FILE);
+    })
     .catch((err) => {
       console.error("briefing cache", err);
     });
@@ -348,46 +395,87 @@ async function readRemembered(): Promise<{ at: number; data: Briefing } | null> 
   }
 }
 
+function weight(briefing: Briefing) {
+  return briefing.stations.length * 2 + briefing.regions.length * 4 + (briefing.day ? 6 : 0) + briefing.outlook.length;
+}
+
+function publish(feeds: Feeds, data: Briefing) {
+  if (data.failed) return false;
+  if (!data.regions.length && !data.stations.length) return false;
+  const s = state();
+  // One wave can come back thinner than the last (a 429 on half the feeds).
+  // Keep the better picture while it is still recent.
+  if (s.cache && Date.now() - s.cache.at < REGRESSION_MS && weight(data) < weight(s.cache.data)) return false;
+  const at = Date.now();
+  s.cache = { at, partial: data.partial, data, feeds };
+  remember(at, data);
+  return true;
+}
+
+async function pull(feeds: Feeds, paths: readonly string[], waitOnLimit: boolean) {
+  await wave(paths, feeds, waitOnLimit);
+  publish(feeds, assemble(feeds));
+}
+
+/**
+ * Returns as soon as the six quick feeds land, so a cold server answers in a
+ * second or two instead of sitting through the rate-limit pause that separates
+ * the quick wave from the slow one. The slow feeds finish in the background
+ * and publish themselves when they arrive.
+ */
 async function refreshAll(): Promise<Briefing | null> {
-  if (refreshFlight) return refreshFlight;
-  refreshFlight = (async () => {
-    const feeds: Feeds = { ...(cache?.feeds ?? {}) };
+  const s = state();
+  if (s.refreshFlight) return s.refreshFlight;
+  if (s.restFlight) return s.cache?.data ?? null;
+  if (s.cache && Date.now() - s.lastStart < REFRESH_GAP_MS) return s.cache.data;
+  s.lastStart = Date.now();
+  s.refreshFlight = (async () => {
+    const feeds: Feeds = { ...(s.cache?.feeds ?? {}) };
     await wave(FAST, feeds, false);
-    await sleep(WINDOW_MS);
-    await wave(REST, feeds, true);
-    const missing = [...FAST, ...REST].filter((path) => !feeds[path]);
-    if (missing.length > 0 && missing.length <= 6) await wave(missing, feeds, false);
     const data = assemble(feeds);
-    if (!data.failed) {
-      const at = Date.now();
-      cache = { at, partial: data.partial, data, feeds };
-      remember(at, data);
-    }
-    return data.failed ? (cache?.data ?? data) : data;
+    publish(feeds, data);
+    s.restFlight = (async () => {
+      await sleep(WINDOW_MS);
+      await wave(REST, feeds, true);
+      const missing = [...FAST, ...REST].filter((path) => !feeds[path]);
+      if (missing.length > 0) await pull(feeds, missing.slice(0, 6), false);
+      else publish(feeds, assemble(feeds));
+    })().finally(() => {
+      s.restFlight = null;
+    });
+    return s.cache?.data ?? data;
   })().finally(() => {
-    refreshFlight = null;
+    s.refreshFlight = null;
   });
-  return refreshFlight;
+  return s.refreshFlight;
+}
+
+function boot() {
+  const s = state();
+  if (typeof window !== "undefined") return Promise.resolve();
+  if (s.bootFlight) return s.bootFlight;
+  s.bootFlight = readRemembered().then((saved) => {
+    if (saved && !s.cache) s.cache = { at: saved.at, partial: saved.data.partial, data: saved.data, feeds: {} };
+  });
+  return s.bootFlight;
 }
 
 export const getBriefing = createServerFn({ method: "GET" }).handler(async () => {
-  if (cache && (cache.data.stations.length > 0 || cache.data.regions.length > 0)) {
-    const stale = cache.partial || Date.now() - cache.at >= POLL_MS;
+  await boot();
+  const s = state();
+  if (s.cache && (s.cache.data.stations.length > 0 || s.cache.data.regions.length > 0)) {
+    const stale = s.cache.partial || Date.now() - s.cache.at >= POLL_MS;
     if (stale) void refreshAll();
-    return cache.data;
+    return s.cache.data;
   }
-  return (await refreshAll()) ?? cache?.data ?? assemble({});
+  return (await refreshAll()) ?? s.cache?.data ?? assemble({});
 });
 
 if (typeof window === "undefined") {
-  const slot = globalThis as typeof globalThis & { __weatherTimer?: ReturnType<typeof setInterval> };
-  if (slot.__weatherTimer) clearInterval(slot.__weatherTimer);
-  void readRemembered()
-    .then((saved) => {
-      if (saved && !cache) cache = { at: saved.at, partial: saved.data.partial, data: saved.data, feeds: {} };
-    })
-    .finally(() => {
-      void refreshAll();
-      slot.__weatherTimer = setInterval(() => void refreshAll(), POLL_MS);
-    });
+  const s = state();
+  if (s.timer) clearInterval(s.timer);
+  void boot().finally(() => {
+    void refreshAll();
+    s.timer = setInterval(() => void refreshAll(), POLL_MS);
+  });
 }
